@@ -73,8 +73,12 @@ async function doRoute() {
   if (!session) return renderSignIn();
   if (state.needsPassword) return renderSetPassword();
 
+  // Two-step verification is a database switch (public.app_settings): off while
+  // CIS Tech is a prototype, required before real patient data. If the check
+  // fails, ask for it anyway.
+  const { data: mfaRequired, error: mfaError } = await supabase.rpc("mfa_required");
   const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
-  if (aal?.currentLevel !== "aal2") {
+  if ((mfaRequired !== false || mfaError) && aal?.currentLevel !== "aal2") {
     const { data: factors } = await supabase.auth.mfa.listFactors();
     const verified = factors?.totp.find((f) => f.status === "verified");
     return verified ? renderMfaChallenge(verified.id) : renderMfaEnroll();
@@ -133,7 +137,7 @@ function renderSignIn(note = "") {
 function renderSetPassword() {
   authShell("Choose a password", `
     <form id="f" class="stack">
-      <p class="muted">At least 12 characters. Next you'll set up two-step verification.</p>
+      <p class="muted">At least 12 characters.</p>
       <label class="field">New password<input id="pw" type="password" autocomplete="new-password" minlength="12" required></label>
       <button class="btn primary">Save password</button>
       <p class="status" id="st" aria-live="polite"></p>

@@ -33,6 +33,10 @@ grant execute on all functions in schema pg_temp to authenticated, anon;
 set role authenticated;
 
 -- Without two-step verification nothing works.
+-- These checks cover the launch setting: two-step verification required.
+reset role;
+update public.app_settings set require_mfa = true;
+set role authenticated;
 select pg_temp.act_as('00000000-0000-0000-0000-00000000000a', 'aal1');
 select pg_temp.check(pg_temp.fails($q$ select public.create_agency('Agency A', 'home_health') $q$),
   'cannot create an agency without two-step verification');
@@ -147,5 +151,22 @@ set role anon;
 select pg_temp.check(((public.keepalive()) ->> 'live_clients')::boolean = false, 'keep-alive: the founder and test accounts do not count');
 select pg_temp.check(pg_temp.fails($q$ select * from public.internal_users $q$), 'visitors cannot read the internal user list');
 reset role;
+
+-- Prototype setting: two-step verification switched off.
+update public.app_settings set require_mfa = false;
+set role anon;
+select pg_temp.check(public.mfa_required() = false, 'the app can see that two-step verification is off');
+reset role;
+set role authenticated;
+select pg_temp.act_as('00000000-0000-0000-0000-00000000000a', 'aal1');
+select pg_temp.check((select count(*) > 0 from public.referrals), 'with two-step off, a password-only sign-in reaches the agency');
+select pg_temp.act_as('00000000-0000-0000-0000-00000000000b', 'aal1');
+select pg_temp.check((select count(*) = 0 from public.referrals), 'with two-step off, agencies still cannot see each other''s referrals');
+reset role;
+set role anon;
+select pg_temp.check(pg_temp.fails($q$ update public.app_settings set require_mfa = false $q$), 'visitors cannot change the setting');
+reset role;
+delete from public.app_settings;
+select pg_temp.check(public.mfa_required(), 'if the setting is missing, two-step verification is required');
 
 select 'ALL CHECKS PASSED' as result;
