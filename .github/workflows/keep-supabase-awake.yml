@@ -1,0 +1,40 @@
+# Keeps the free Supabase project from pausing (it pauses after 7 days with no
+# activity). Runs every 3 days and calls public.keepalive(), which reads no
+# patient data. When a real client agency has signed in during the last 7 days,
+# this job disables itself: real use keeps the project awake from then on.
+# See supabase/migrations/20261214215028_keepalive.sql.
+name: Keep Supabase awake
+
+on:
+  schedule:
+    - cron: "17 14 */3 * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+env:
+  SUPABASE_URL: https://ujipbvsfdvowuauadewu.supabase.co
+  # Publishable key: public by design (the website ships it). Row level security protects the data.
+  SUPABASE_PUBLISHABLE_KEY: sb_publishable_w8IEb11sxGZM-vxrfy444g_FiloS1Jg
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping the database
+        id: ping
+        run: |
+          resp=$(curl -fsS --retry 3 --retry-delay 20 -X POST "$SUPABASE_URL/rest/v1/rpc/keepalive" \
+            -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H "Content-Type: application/json" -d '{}')
+          echo "Response: $resp"
+          echo "live=$(echo "$resp" | jq -r '.live_clients')" >> "$GITHUB_OUTPUT"
+
+      - name: Turn this job off once real clients are using the app
+        if: steps.ping.outputs.live == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "A real client agency signed in during the last 7 days. Disabling the keep-alive."
+          gh workflow disable "${{ github.workflow }}" --repo "${{ github.repository }}"

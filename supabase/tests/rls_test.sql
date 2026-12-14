@@ -127,4 +127,25 @@ select pg_temp.check(pg_temp.fails($q$ select * from public.demo_requests $q$), 
 reset role;
 select pg_temp.check((select count(*) = 1 from public.demo_requests), 'the request was saved');
 
+-- Keep-alive: visitors get one yes/no answer and nothing else.
+set role anon;
+select pg_temp.check(((public.keepalive()) ->> 'live_clients')::boolean = false, 'keep-alive: no real client sign-ins yet');
+select pg_temp.check(pg_temp.fails($q$ select * from public.internal_agencies $q$), 'visitors cannot read the internal agency list');
+reset role;
+update auth.users set last_sign_in_at = now() where id = '00000000-0000-0000-0000-00000000000a';
+set role anon;
+select pg_temp.check(((public.keepalive()) ->> 'live_clients')::boolean, 'keep-alive: a client agency signing in counts as live');
+reset role;
+insert into public.internal_agencies (agency_id, note) select agency_id, 'test' from public.memberships
+  where user_id = '00000000-0000-0000-0000-00000000000a' on conflict do nothing;
+set role anon;
+select pg_temp.check(((public.keepalive()) ->> 'live_clients')::boolean = false, 'keep-alive: internal and demo agencies do not count');
+reset role;
+delete from public.internal_agencies;
+insert into public.internal_users (user_id, note) values ('00000000-0000-0000-0000-00000000000a', 'test');
+set role anon;
+select pg_temp.check(((public.keepalive()) ->> 'live_clients')::boolean = false, 'keep-alive: the founder and test accounts do not count');
+select pg_temp.check(pg_temp.fails($q$ select * from public.internal_users $q$), 'visitors cannot read the internal user list');
+reset role;
+
 select 'ALL CHECKS PASSED' as result;
