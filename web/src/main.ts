@@ -2,6 +2,7 @@ import "./style.css";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { FunctionsHttpError } from "@supabase/supabase-js";
 import { PAYERS, PROVIDER_TYPES, SERVICES, labelOf } from "./catalog";
+import { EMPTY_INTAKE, LTC_APPLICATION, VERIFY_SECTIONS, type IcdCode, clinicalFlags, normalizeIntake, type Intake, type Verification, type VerifySection } from "./intake";
 import { formatDate, recommend, replyText, type Profile, type Recommendation } from "./match";
 import { supabase } from "./supabase";
 
@@ -28,6 +29,8 @@ type Referral = {
   recommendation: Recommendation | null;
   reply_text: string | null;
   responded_at: string | null;
+  intake: Intake;
+  verification: Verification;
 };
 type View = "queue" | "new" | "profile" | "team" | "activity";
 
@@ -48,6 +51,9 @@ const state = {
   channel: null as RealtimeChannel | null,
   loggedIds: "",
   needsPassword: arrivedToSetPassword,
+  email: "",
+  openIntake: "" as string, // referral whose intake checklist is expanded on the queue
+  draftVerification: {} as Verification, // sign-offs on the new-referral form
 };
 
 const root = document.getElementById("root")!;
@@ -71,6 +77,7 @@ function route(): Promise<void> {
 async function doRoute() {
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return renderSignIn();
+  state.email = session.user.email ?? "";
   if (state.needsPassword) return renderSetPassword();
 
   // Two-step verification is a database switch (public.app_settings): off while
@@ -276,13 +283,14 @@ async function loadProfile() {
 async function loadReferrals() {
   const { data, error } = await supabase
     .from("referrals")
-    .select("id, received_at, source, source_contact, patient_initials, age, diagnosis, needs, payer, location, start_date, notes, status, recommendation, reply_text, responded_at")
+    .select("id, received_at, source, source_contact, patient_initials, age, diagnosis, needs, payer, location, start_date, notes, status, recommendation, reply_text, responded_at, intake, verification")
     .eq("agency_id", state.agency!.id)
     .order("received_at", { ascending: false })
     .limit(300);
   if (error) return banner(`Couldn't load referrals: ${error.message}`);
-  state.referrals = (data ?? []) as Referral[];
-  if (state.view === "queue") renderQueue();
+  state.referrals = (data ?? []).map((r) => ({ ...r, intake: normalizeIntake(r.intake), verification: (r.verification ?? {}) as Verification })) as Referral[];
+  // Don't redraw the queue under someone who is part-way through editing a checklist.
+  if (state.view === "queue" && !root.querySelector("form.intake-edit.dirty")) renderQueue();
   updateOpenCount();
 }
 
@@ -355,12 +363,15 @@ function renderQueue() {
   $("#go-new").onclick = () => setView("new");
   root.querySelectorAll<HTMLButtonElement>("[data-decide]").forEach((b) => (b.onclick = () => decide(b.dataset.id!, b.dataset.decide as "accepted" | "declined", b)));
   root.querySelectorAll<HTMLButtonElement>("[data-copy]").forEach((b) => (b.onclick = () => copyReply(b)));
+  root.querySelectorAll<HTMLDetailsElement>("details[data-intake]").forEach(bindIntakeEditor);
   tick();
   logViews();
 }
 
 function cardHTML(r: Referral) {
   const rec = r.status === "open" ? recommend(r, state.profile) : (r.recommendation ?? recommend(r, state.profile));
+  const flags = clinicalFlags(r.intake);
+  const nVerified = VERIFY_SECTIONS.filter(([k]) => r.verification[k]).length;
   const chip = { accept: ["accept", "Recommend accept"], review: ["review", "Needs review"], decline: ["decline", "Recommend decline"] }[rec.verdict];
   const right = r.status === "open"
     ? `<span class="chip ${chip[0]}">${chip[1]}</span>`
@@ -381,10 +392,19 @@ function cardHTML(r: Referral) {
         <span>Payer <b>${esc(r.payer ? labelOf(PAYERS, r.payer) : "Unknown")}</b></span>
         <span>Location <b>${esc(r.location || "Unknown")}</b></span>
         ${r.start_date ? `<span>Start <b>${esc(formatDate(r.start_date))}</b></span>` : ""}
+        ${r.intake.copay ? `<span>Copay <b>${esc(r.intake.copay)}</b></span>` : ""}
+        ${r.payer && r.payer !== "private_pay" ? `<span>Insurance <b>${r.verification.insurance ? "Verified" : "Not verified"}</b></span>` : ""}
       </div>
+      ${flags.length ? `<div class="flags">${flags.map((f) => `<span class="chip review">${esc(f)}</span>`).join("")}</div>` : ""}
       <div class="facts"><span>Needs <b>${esc(r.needs.map((n) => labelOf(SERVICES, n)).join(", ") || "None listed")}</b></span></div>
       ${r.notes ? `<p class="muted small">${esc(r.notes)}</p>` : ""}
       <ul class="reasons">${rec.reasons.map((x) => `<li class="${x.kind}">${esc(x.text)}</li>`).join("")}</ul>
+      <details class="intake-box" data-intake="${esc(r.id)}" ${state.openIntake === r.id ? "open" : ""}>
+        <summary>Intake checklist <span class="muted small">${nVerified} of ${VERIFY_SECTIONS.length} sections verified</span></summary>
+        <form class="intake-edit" autocomplete="off">${intakeHTML(r.intake, r.verification)}
+          <div class="actions"><button class="btn primary small">Save checklist</button><span class="status" aria-live="polite"></span></div>
+        </form>
+      </details>
       ${actions}
     </div></article>`;
 }
@@ -484,10 +504,16 @@ function renderIntake() {
         </div>
         <fieldset class="field"><legend>Care needs</legend><div class="checks">${SERVICES.map(([v, l]) => `<label><input type="checkbox" value="${v}" name="need">${l}</label>`).join("")}</div></fieldset>
         <label class="field">Notes<textarea id="f-notes" rows="2" maxlength="2000"></textarea></label>
+        <div id="f-intake">${intakeHTML(EMPTY_INTAKE, {})}</div>
         <div class="preview" id="preview"></div>
         <div class="actions"><button class="btn primary" id="add">Add to queue</button><span class="status" id="add-st" aria-live="polite"></span></div>
       </form>
     </div>`;
+  state.draftVerification = {};
+  bindVerifyButtons($("#f-intake"), state.draftVerification, () => renderPreview());
+  bindIcdList($("#f-intake"), () => renderPreview());
+  bindLtcRequest($("#f-intake"), () => readForm(), () => renderPreview());
+  bindPcpLetter($("#f-intake"), () => readForm(), () => {});
   $("#extract").onclick = extract;
   $("#ref-form").oninput = renderPreview;
   $("#ref-form").onsubmit = addReferral;
@@ -507,6 +533,8 @@ function readForm() {
     location: v("#f-location") || null,
     notes: v("#f-notes") || null,
     needs: [...root.querySelectorAll<HTMLInputElement>('input[name="need"]:checked')].map((i) => i.value),
+    intake: readIntake($("#f-intake")),
+    verification: state.draftVerification,
   };
 }
 
@@ -540,6 +568,7 @@ async function extract() {
   $<HTMLInputElement>("#f-location").value = f.location;
   $<HTMLTextAreaElement>("#f-notes").value = f.notes;
   root.querySelectorAll<HTMLInputElement>('input[name="need"]').forEach((i) => (i.checked = f.needs.includes(i.value)));
+  if (f.intake) writeIntake($("#f-intake"), normalizeIntake(f.intake));
   renderPreview();
   setStatus("#ex-st", "Done. Check the details, then add it to the queue.");
 }
@@ -556,6 +585,277 @@ async function addReferral(e: Event) {
   if (error) return setStatus("#add-st", `Couldn't add the referral: ${error.message}`, true);
   await loadReferrals();
   setView("queue");
+}
+
+// ----- Intake checklist (new-referral form and queue cards) -----
+
+const YES_NO = (k: keyof Intake, v: string) =>
+  `<select data-k="${k}">${[["", "Unknown"], ["yes", "Yes"], ["no", "No"]].map(([o, l]) => `<option value="${o}" ${o === v ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+const TEXT = (k: keyof Intake, v: string, extra = "") => `<input data-k="${k}" value="${esc(v)}" maxlength="500" ${extra}>`;
+
+function intakeHTML(i: Intake, v: Verification) {
+  const sec = (k: VerifySection, title: string, body: string) =>
+    `<fieldset class="intake-sec" data-sec="${k}"><legend>${title}</legend>${body}<div class="verify" data-verify="${k}">${verifyBarHTML(k, v)}</div></fieldset>`;
+  return sec("contact", "Patient and contact", `
+      <div class="grid3">
+        <label class="field">Date of birth<input type="date" data-k="dob" value="${esc(i.dob)}"></label>
+        <label class="field">Patient phone${TEXT("patientPhone", i.patientPhone, 'type="tel"')}</label>
+        <label class="field">Address${TEXT("patientAddress", i.patientAddress)}</label>
+      </div>
+      <div class="grid2">
+        <label class="field">Caregiver or contact (name, relationship)${TEXT("caregiverName", i.caregiverName)}</label>
+        <label class="field">Caregiver phone${TEXT("caregiverPhone", i.caregiverPhone, 'type="tel"')}</label>
+      </div>
+      <div class="grid3">
+        <label class="field">Primary care physician${TEXT("pcpName", i.pcpName, 'placeholder="Dr. name"')}</label>
+        <label class="field">Practice${TEXT("pcpPractice", i.pcpPractice)}</label>
+        <label class="field">PCP email${TEXT("pcpEmail", i.pcpEmail, 'type="email"')}</label>
+      </div>
+      <div class="grid3">
+        <label class="field">PCP phone${TEXT("pcpPhone", i.pcpPhone, 'type="tel"')}</label>
+        <label class="field">PCP fax${TEXT("pcpFax", i.pcpFax, 'type="tel"')}</label>
+        <div class="field end"><button type="button" class="btn small" data-pcp-letter>Write to the PCP</button></div>
+      </div>
+      <div class="pcp-msg" hidden></div>`)
+    + sec("insurance", "Insurance", `
+      <div class="grid3">
+        <label class="field">Plan name${TEXT("insurancePlan", i.insurancePlan, 'placeholder="e.g. Humana Gold Plus HMO"')}</label>
+        <label class="field">Member ID${TEXT("memberId", i.memberId)}</label>
+        <label class="field">Group number${TEXT("groupNumber", i.groupNumber)}</label>
+      </div>
+      <div class="grid3">
+        <label class="field">Secondary insurance${TEXT("secondaryInsurance", i.secondaryInsurance)}</label>
+        <label class="field">Copay${TEXT("copay", i.copay, 'placeholder="e.g. $20 per visit"')}</label>
+        <label class="field">Deductible left${TEXT("deductible", i.deductible)}</label>
+      </div>
+      <div class="grid3"><label class="field">Prior authorization required${YES_NO("authRequired", i.authRequired)}</label></div>`)
+    + sec("clinical", "Clinical screening", `
+      <div class="grid3">
+        <label class="field">Nursing home stays, last 12 months<input type="number" min="0" max="99" data-k="nursingHomeStays" value="${i.nursingHomeStays ?? ""}"></label>
+        <label class="field">High-cost medications${TEXT("highCostMeds", i.highCostMeds, 'placeholder="None, or list them"')}</label>
+        <label class="field">Behaviors${TEXT("behaviors", i.behaviors, 'placeholder="e.g. wandering, aggression"')}</label>
+      </div>
+      <div class="grid4">
+        <label class="field">Ventilator${YES_NO("ventilator", i.ventilator)}</label>
+        <label class="field">PEG tube${YES_NO("pegTube", i.pegTube)}</label>
+        <label class="field">Restraints (current or past)${YES_NO("restraints", i.restraints)}</label>
+        <label class="field">Dialysis${YES_NO("dialysis", i.dialysis)}</label>
+      </div>
+      <div class="grid3">
+        <label class="field">Dialysis details${TEXT("dialysisDetails", i.dialysisDetails, 'placeholder="Type, schedule, center"')}</label>
+        <label class="field">Chemotherapy${YES_NO("chemo", i.chemo)}</label>
+        <label class="field">Chemo medications${TEXT("chemoDetails", i.chemoDetails)}</label>
+      </div>
+      <div class="grid3">
+        <label class="field">Isolation precautions${YES_NO("isolation", i.isolation)}</label>
+        <label class="field">Organism and precaution type${TEXT("isolationDetails", i.isolationDetails, 'placeholder="e.g. MRSA, contact"')}</label>
+      </div>`)
+    + sec("coding", "Diagnosis codes (ICD-10-CM), in billing order", `
+      <p class="muted small">The first code is the primary diagnosis, the main reason for this admission; the rest follow by how much they affect care. Claude suggests these from the referral. A qualified coder should confirm them against the full record before you bill.</p>
+      <ol class="icd-list">${i.icd10.map(icdRowHTML).join("")}</ol>
+      <div><button type="button" class="btn small" data-icd-add>+ Add code</button></div>`)
+    + sec("ltc", "Long-term care screen", `
+      <p class="muted small">Whether the patient looks likely to meet nursing facility level of care, the standard for long-term care Medicaid. The facility's MDS assessment and your state's level-of-care review make the final call.</p>
+      <div class="grid3">
+        <label class="field">Likely to qualify<select data-k="ltcLikely">${[["", "Not screened"], ["likely", "Likely"], ["unclear", "Unclear: need more information"], ["unlikely", "Unlikely"]].map(([o, l]) => `<option value="${o}" ${o === i.ltcLikely ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        <label class="field">Daily activities needing hands-on help${TEXT("adlHelp", i.adlHelp, 'placeholder="e.g. bathing, dressing, transfers, toileting"')}</label>
+        <label class="field">Memory and decision-making${TEXT("cognition", i.cognition, 'placeholder="e.g. moderate dementia, needs supervision"')}</label>
+      </div>
+      <label class="field">Why<textarea data-k="ltcReasons" rows="2" maxlength="1000">${esc(i.ltcReasons)}</textarea></label>
+      <div class="grid3">
+        <label class="field">Long-term care Medicaid application<select data-k="ltcApplication">${LTC_APPLICATION.map(([o, l]) => `<option value="${o}" ${o === i.ltcApplication ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        <label class="field">Application notes${TEXT("ltcNotes", i.ltcNotes, 'placeholder="Who is applying, case number, dates"')}</label>
+        <div class="field end"><button type="button" class="btn small" data-ltc-request>Ask the facility to apply</button></div>
+      </div>
+      <div class="ltc-msg" hidden></div>`);
+}
+
+function icdRowHTML(c: IcdCode, n = 0) {
+  return `<li class="icd-row">
+    <input data-icd="code" value="${esc(c.code)}" maxlength="8" placeholder="Code" aria-label="ICD-10 code ${n + 1}">
+    <input data-icd="description" value="${esc(c.description)}" maxlength="200" placeholder="Description">
+    <input data-icd="why" value="${esc(c.why)}" maxlength="300" placeholder="Why it's in this position">
+    <span class="icd-btns"><button type="button" class="link" data-icd-move="-1" title="Move up">↑</button><button type="button" class="link" data-icd-move="1" title="Move down">↓</button><button type="button" class="link" data-icd-del title="Remove">✕</button></span>
+  </li>`;
+}
+
+/** Add, remove and reorder rows in the diagnosis code list. */
+function bindIcdList(scope: HTMLElement, changed: () => void) {
+  scope.addEventListener("click", (e) => {
+    const t = e.target as HTMLElement;
+    const list = scope.querySelector<HTMLOListElement>(".icd-list");
+    if (!list) return;
+    const row = t.closest<HTMLLIElement>(".icd-row");
+    if (t.closest("[data-icd-add]")) list.insertAdjacentHTML("beforeend", icdRowHTML({ code: "", description: "", why: "" }));
+    else if (row && t.closest("[data-icd-del]")) row.remove();
+    else if (row && t.closest("[data-icd-move]")) {
+      const up = t.closest<HTMLElement>("[data-icd-move]")!.dataset.icdMove === "-1";
+      const other = up ? row.previousElementSibling : row.nextElementSibling;
+      if (other) up ? other.before(row) : other.after(row);
+    } else return;
+    changed();
+  });
+}
+
+/** A request to the referring facility to start the long-term care Medicaid application. */
+function ltcRequestText(r: { source_contact: string | null; source: string | null; patient_initials: string | null }, i: Intake, agencyName: string) {
+  const who = (r.source_contact || r.source || "there").split(",")[0].trim();
+  const pt = (r.patient_initials || "this patient").replace(/\.$/, "");
+  const why = [i.adlHelp && `needs hands-on help with ${i.adlHelp}`, i.cognition].filter(Boolean).join("; ");
+  return `Hi ${who}, ${agencyName} is reviewing the referral for ${pt}. ${pt} appears to meet nursing facility level of care${why ? ` (${why})` : ""} and will likely need long-term care. Could your team start the long-term care Medicaid application, or connect us with the family or representative who will? Please send the case number once it's submitted so we can follow it. Thank you.`;
+}
+
+function bindLtcRequest(scope: HTMLElement, ref: () => { source_contact: string | null; source: string | null; patient_initials: string | null }, changed: () => void) {
+  scope.addEventListener("click", (e) => {
+    if (!(e.target as HTMLElement).closest("[data-ltc-request]")) return;
+    const sel = scope.querySelector<HTMLSelectElement>('[data-k="ltcApplication"]')!;
+    if (!sel.value) sel.value = "requested";
+    const msg = scope.querySelector<HTMLElement>(".ltc-msg")!;
+    msg.hidden = false;
+    msg.innerHTML = `<div class="reply"><div class="reply-head"><b>Request to send to the facility</b><button type="button" class="btn small" data-copy-ltc>Copy</button></div><p>${esc(ltcRequestText(ref(), readIntake(scope), state.agency!.name))}</p></div>`;
+    msg.querySelector<HTMLButtonElement>("[data-copy-ltc]")!.onclick = (ev) => {
+      const b = ev.currentTarget as HTMLButtonElement;
+      navigator.clipboard.writeText(msg.querySelector("p")!.textContent ?? "").then(() => { b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1500); });
+    };
+    changed();
+  });
+}
+
+type RefLike = { source_contact: string | null; source: string | null; patient_initials: string | null; age: number | null; diagnosis: string | null; start_date: string | null; needs: string[]; status?: string };
+
+/** A letter to the patient's primary care physician about this referral, asking for what the agency needs from them. */
+function pcpLetterText(r: RefLike, i: Intake, agencyName: string, providerType: string) {
+  const dr = i.pcpName ? (/^dr\.?\s/i.test(i.pcpName) ? i.pcpName : `Dr. ${i.pcpName}`) : "Doctor";
+  const pt = (r.patient_initials || "your patient").replace(/\.$/, "");
+  const dob = i.dob ? ` (DOB ${i.dob})` : "";
+  const when = r.start_date ? ` with care to start ${formatDate(r.start_date)}` : "";
+  const services = r.needs.map((n) => labelOf(SERVICES, n).toLowerCase()).join(", ");
+  const codes = i.icd10.length ? `\n\nDiagnoses on the referral (ICD-10-CM, primary first): ${i.icd10.map((c) => `${c.code} ${c.description}`.trim()).join("; ")}.` : r.diagnosis ? `\n\nDiagnoses on the referral: ${r.diagnosis}.` : "";
+  const asks = {
+    home_health: "please confirm you will sign the home health plan of care (CMS-485) and certify the face-to-face encounter, and send any recent office notes, medication list and orders",
+    hospice: "please let us know whether you will serve as attending physician and certify terminal illness, and send recent office notes, the medication list and any history supporting the prognosis",
+    snf: "please send recent office notes, the medication list, advance directives and any history we should know for the nursing facility admission",
+  }[providerType as "home_health" | "hospice" | "snf"] ?? "please send recent office notes and the medication list";
+  return `${dr},
+
+We're writing to let you know that your patient ${pt}${dob} was recently in the hospital${r.source ? ` (${r.source})` : ""} and has been referred to ${agencyName}${when}.${services ? ` Services requested: ${services}.` : ""}${codes}
+
+The hospital discharge summary and referral clinicals are attached for your records.
+
+To coordinate care, ${asks}.
+
+Please reply to this message or call us with any questions.
+
+Thank you,
+${agencyName}`;
+}
+
+/** What to ask the patient or caregiver when the referral doesn't name a primary care physician. */
+function askForPcpText(agencyName: string) {
+  return `Hi, this is ${agencyName}. We're getting ready to care for you after your hospital stay. Who is your primary care doctor? We need their name, their practice, and their phone, fax or email, so we can send them your hospital discharge summary and keep them updated on your care.`;
+}
+
+function bindPcpLetter(scope: HTMLElement, ref: () => RefLike, changed: () => void) {
+  scope.addEventListener("click", (e) => {
+    if (!(e.target as HTMLElement).closest("[data-pcp-letter]")) return;
+    const i = readIntake(scope);
+    const box0 = scope.querySelector<HTMLElement>(".pcp-msg")!;
+    if (!i.pcpName.trim()) {
+      const ask = askForPcpText(state.agency!.name);
+      box0.hidden = false;
+      box0.innerHTML = `<div class="reply"><div class="reply-head"><b>No primary care physician in the referral. Ask the patient or caregiver:</b><button type="button" class="btn small" data-copy-ask>Copy</button></div>
+        <p>${esc(ask)}</p><p class="muted small">Enter the doctor's details above, then press Write to the PCP again for the letter with the discharge summary.</p></div>`;
+      box0.querySelector<HTMLButtonElement>("[data-copy-ask]")!.onclick = (ev) => {
+        const b = ev.currentTarget as HTMLButtonElement;
+        navigator.clipboard.writeText(ask).then(() => { b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1500); });
+      };
+      return;
+    }
+    const text = pcpLetterText(ref(), i, state.agency!.name, state.agency!.provider_type);
+    const subject = `Referral for your patient ${(ref().patient_initials || "").replace(/\.$/, "")}`.trim();
+    const box = scope.querySelector<HTMLElement>(".pcp-msg")!;
+    box.hidden = false;
+    box.innerHTML = `<div class="reply"><div class="reply-head"><b>Letter to the primary care physician</b>
+        <span class="actions"><button type="button" class="btn small" data-copy-pcp>Copy</button>
+        ${i.pcpEmail ? `<a class="btn small primary" href="mailto:${encodeURIComponent(i.pcpEmail)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(text)}">Open in my email</a>` : ""}</span></div>
+      <p style="white-space:pre-wrap">${esc(text)}</p>
+      <p class="muted small">Attach the discharge summary and referral clinicals before sending, and send it by secure (encrypted) email or fax: it contains patient health information.${i.pcpEmail ? "" : " Add the PCP's email above to open it in your email."}</p></div>`;
+    box.querySelector<HTMLButtonElement>("[data-copy-pcp]")!.onclick = (ev) => {
+      const b = ev.currentTarget as HTMLButtonElement;
+      navigator.clipboard.writeText(text).then(() => { b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1500); });
+    };
+    changed();
+  });
+}
+
+function verifyBarHTML(k: VerifySection, v: Verification) {
+  const done = v[k];
+  return done
+    ? `<span class="ok-text">Verified by ${esc(done.by)} on ${esc(new Date(done.at).toLocaleString())}${done.note ? `: ${esc(done.note)}` : ""}</span>
+       <button type="button" class="link" data-unverify="${k}">Undo</button>`
+    : `<input class="verify-note" placeholder="${k === "insurance" ? "How verified, e.g. called payer, ref #" : "Note (optional)"}" maxlength="300">
+       <button type="button" class="btn small" data-mark="${k}">Mark verified</button>`;
+}
+
+function bindVerifyButtons(scope: HTMLElement, v: Verification, changed: () => void) {
+  scope.onclick = (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-mark],[data-unverify]");
+    if (!b) return;
+    const k = (b.dataset.mark ?? b.dataset.unverify) as VerifySection;
+    if (b.dataset.mark) {
+      const note = scope.querySelector<HTMLInputElement>(`[data-verify="${k}"] .verify-note`)?.value.trim() ?? "";
+      v[k] = { by: state.email || "staff", at: new Date().toISOString(), note };
+    } else delete v[k];
+    scope.querySelector(`[data-verify="${k}"]`)!.innerHTML = verifyBarHTML(k, v);
+    changed();
+  };
+}
+
+function readIntake(scope: HTMLElement): Intake {
+  const out: Record<string, unknown> = {};
+  scope.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-k]").forEach((el) => {
+    const k = el.dataset.k!;
+    out[k] = k === "nursingHomeStays" ? (el.value === "" ? null : Number(el.value)) : el.value.trim();
+  });
+  out.icd10 = [...scope.querySelectorAll<HTMLElement>(".icd-row")].map((row) => {
+    const f = (n: string) => row.querySelector<HTMLInputElement>(`[data-icd="${n}"]`)!.value.trim();
+    return { code: f("code"), description: f("description"), why: f("why") };
+  });
+  return normalizeIntake(out);
+}
+
+function writeIntake(scope: HTMLElement, i: Intake) {
+  scope.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-k]").forEach((el) => {
+    const val = i[el.dataset.k as keyof Intake];
+    el.value = val == null ? "" : String(val);
+  });
+  const list = scope.querySelector(".icd-list");
+  if (list) list.innerHTML = i.icd10.map(icdRowHTML).join("");
+}
+
+function bindIntakeEditor(box: HTMLDetailsElement) {
+  const id = box.dataset.intake!;
+  const r = state.referrals.find((x) => x.id === id);
+  if (!r) return;
+  const form = box.querySelector<HTMLFormElement>("form")!;
+  const st = form.querySelector<HTMLElement>(".status")!;
+  const v: Verification = structuredClone(r.verification);
+  box.ontoggle = () => { if (box.open) state.openIntake = id; else if (state.openIntake === id) state.openIntake = ""; };
+  form.oninput = () => form.classList.add("dirty");
+  const save = async () => {
+    st.textContent = "Saving…";
+    st.classList.remove("err");
+    const { error } = await supabase.from("referrals").update({ intake: readIntake(form), verification: v }).eq("id", id);
+    if (error) { st.textContent = `Couldn't save: ${error.message}`; st.classList.add("err"); return; }
+    form.classList.remove("dirty");
+    await loadReferrals();
+  };
+  // Marking a section verified saves the checklist straight away.
+  bindVerifyButtons(form, v, save);
+  bindIcdList(form, () => form.classList.add("dirty"));
+  bindLtcRequest(form, () => r, () => form.classList.add("dirty"));
+  bindPcpLetter(form, () => r, () => {});
+  form.onsubmit = (e) => { e.preventDefault(); save(); };
 }
 
 // ----- Facility profile -----

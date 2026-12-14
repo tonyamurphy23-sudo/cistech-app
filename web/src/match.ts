@@ -1,4 +1,5 @@
 import { PAYERS, SERVICES, labelOf } from "./catalog";
+import type { Intake, Verification } from "./intake";
 
 export type Verdict = "accept" | "review" | "decline";
 export type Reason = { kind: "ok" | Verdict; text: string; reply?: string };
@@ -9,6 +10,9 @@ export type ReferralInput = {
   payer: string | null;
   location: string | null;
   diagnosis: string | null;
+  /** The intake checklist. Left out, the screening checks are skipped. */
+  intake?: Intake;
+  verification?: Verification;
 };
 
 export type Profile = {
@@ -59,11 +63,42 @@ export function recommend(r: ReferralInput, p: Profile | null): Recommendation {
     : { kind: "decline", text: "No openings right now", reply: "we have no openings right now" });
 
   if (!r.diagnosis?.trim()) reasons.push({ kind: "review", text: "Diagnosis missing." });
+  if (r.intake) reasons.push(...screen(r.intake, r.verification ?? {}, r.payer, services));
 
   const verdict: Verdict = reasons.some((x) => x.kind === "decline") ? "decline"
     : reasons.some((x) => x.kind === "review") ? "review" : "accept";
   reasons.sort((a, b) => ORDER[a.kind] - ORDER[b.kind]);
   return { verdict, reasons };
+}
+
+/** Checks from the intake checklist: insurance, and the high-acuity clinical items. */
+function screen(i: Intake, v: Verification, payer: string | null, services: Set<string>): Reason[] {
+  const out: Reason[] = [];
+  const needsService = (id: string, what: string, missing: "decline" | "review", reply: string) =>
+    out.push(services.has(id)
+      ? { kind: "ok", text: `${what}: you provide ${labelOf(SERVICES, id).toLowerCase()}` }
+      : missing === "decline"
+        ? { kind: "decline", text: `${what}, and ${labelOf(SERVICES, id).toLowerCase()} is not in your services`, reply }
+        : { kind: "review", text: `${what}. ${labelOf(SERVICES, id)} is not in your services; confirm you can manage it.` });
+
+  if (payer && payer !== "private_pay") {
+    if (v.insurance) out.push({ kind: "ok", text: `Insurance verified${v.insurance.note ? ` (${v.insurance.note})` : ""}` });
+    else out.push({ kind: "review", text: "Insurance not verified yet. Confirm active coverage, copay and authorization." });
+  }
+  if (!i.pcpName.trim()) out.push({ kind: "review", text: "No primary care physician in the referral. Ask the patient or caregiver who it is." });
+  if (i.authRequired === "yes") out.push({ kind: "review", text: "Prior authorization required. Get it before start of care." });
+  if (i.copay.trim()) out.push({ kind: "ok", text: `Copay: ${i.copay.trim()}` });
+
+  if (i.ventilator === "yes") needsService("ventilator", "On a ventilator", "decline", "we can't care for ventilator patients");
+  if (i.pegTube === "yes") needsService("tpn", "Has a PEG tube", "review", "");
+  if (i.dialysis === "yes") needsService("dialysis", `On dialysis${i.dialysisDetails ? ` (${i.dialysisDetails})` : ""}`, "review", "");
+  if (i.behaviors.trim()) needsService("behavioral", `Behaviors: ${i.behaviors.trim()}`, "review", "");
+  if (i.chemo === "yes") out.push({ kind: "review", text: `On chemotherapy${i.chemoDetails ? ` (${i.chemoDetails})` : ""}. Confirm who gives it and who pays.` });
+  if (i.highCostMeds.trim()) out.push({ kind: "review", text: `High-cost medications: ${i.highCostMeds.trim()}. Check coverage and cost to you.` });
+  if (i.isolation === "yes") out.push({ kind: "review", text: `Isolation precautions${i.isolationDetails ? ` (${i.isolationDetails})` : ""}. Confirm PPE, staffing and a private room if needed.` });
+  if (i.restraints === "yes") out.push({ kind: "review", text: "Has been on restraints. Get the current orders and behavior history." });
+  if ((i.nursingHomeStays ?? 0) >= 2) out.push({ kind: "review", text: `${i.nursingHomeStays} nursing home stays in the last year. Higher risk of readmission.` });
+  return out;
 }
 
 export function replyText(

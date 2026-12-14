@@ -140,3 +140,21 @@ th { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; colo
   .grid2, .grid3 { grid-template-columns: 1fr; }
   .tabs { margin-left: 0; width: 100%; flex-wrap: nowrap; overflow-x: auto; }
 }
+
+/* Intake checklist */
+.grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+@media (max-width: 720px) { .grid4 { grid-template-columns: 1fr 1fr; } }
+.intake-sec { border: 1px solid var(--line, #dfe3ea); border-radius: 10px; padding: 12px 14px 10px; margin: 12px 0 0; display: grid; gap: 10px; }
+.intake-sec legend { font-weight: 700; padding: 0 6px; }
+.verify { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 0.86rem; }
+.verify .verify-note { flex: 1 1 220px; min-width: 0; }
+.ok-text { color: var(--good); font-weight: 600; }
+.flags { display: flex; flex-wrap: wrap; gap: 6px; }
+.intake-box { border-top: 1px solid var(--line, #dfe3ea); padding-top: 8px; }
+.intake-box summary { cursor: pointer; font-weight: 600; }
+.intake-box[open] summary { margin-bottom: 4px; }
+.icd-list { margin: 0; padding-left: 22px; display: grid; gap: 6px; }
+.icd-row { display: grid; grid-template-columns: 90px 1fr 1.4fr auto; gap: 6px; align-items: center; }
+.icd-row:first-child input[data-icd="code"] { font-weight: 700; }
+.icd-btns { display: flex; gap: 2px; }
+@media (max-width: 720px) { .icd-row { grid-template-columns: 80px 1fr auto; } .icd-row [data-icd="why"] { grid-column: 1 / -1; grid-row: 2; } }
