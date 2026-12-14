@@ -156,19 +156,28 @@ async function renderMfaEnroll() {
   const { data: existing } = await supabase.auth.mfa.listFactors();
   for (const f of existing?.all ?? []) if (f.status === "unverified") await supabase.auth.mfa.unenroll({ factorId: f.id });
 
-  const { data, error } = await supabase.auth.mfa.enroll({ factorType: "totp", friendlyName: "Authenticator app" });
+  // issuer is the account name the authenticator app shows ("CIS Tech").
+  const { data, error } = await supabase.auth.mfa.enroll({
+    factorType: "totp", issuer: "CIS Tech", friendlyName: "Microsoft Authenticator",
+  });
   if (error || !data) return renderMessage("Couldn't start two-step verification", error?.message ?? "Try again.");
+  const key = data.totp.secret.replace(/(.{4})/g, "$1 ").trim();
   authShell("Set up two-step verification", `
-    <p class="muted">CIS Tech holds patient information, so every account uses an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password or similar).</p>
-    <ol class="steps-list"><li>Scan this code with the app.</li><li>Enter the 6-digit code it shows.</li></ol>
-    <img class="qr" src="${esc(data.totp.qr_code)}" alt="QR code for your authenticator app">
-    <p class="muted small">Can't scan? Enter this key: <code>${esc(data.totp.secret)}</code></p>
+    <p class="muted">CIS Tech holds patient information, so every account signs in with a code from Microsoft Authenticator. You set this up once.</p>
+    <ol class="steps-list">
+      <li>Install <b>Microsoft Authenticator</b> on your phone (free from the App Store or Google Play).</li>
+      <li>In the app, tap <b>+</b>, then <b>Other account (Google, Facebook, etc.)</b>.</li>
+      <li>Scan this QR code <b>from inside Microsoft Authenticator</b>, not with your phone's camera. (The camera shows a long line of text that starts with "otpauth" instead of a code.) The app adds an account called <b>CIS Tech</b>.</li>
+      <li>Enter the 6-digit code the app shows for CIS Tech.</li>
+    </ol>
+    <img class="qr" src="${esc(data.totp.qr_code)}" alt="QR code to scan with Microsoft Authenticator">
+    <p class="muted small">Can't scan? In the app choose <b>Enter code manually</b>, use <b>CIS Tech</b> as the account name and this key: <code>${esc(key)}</code></p>
     ${codeForm()}`);
   bindCodeForm(data.id);
 }
 
 function renderMfaChallenge(factorId: string) {
-  authShell("Enter your code", `<p class="muted">Open your authenticator app and enter the 6-digit code for CIS Tech.</p>${codeForm()}
+  authShell("Enter your code", `<p class="muted">Open Microsoft Authenticator and enter the 6-digit code shown under CIS Tech.</p>${codeForm()}
     <button class="link" id="out">Sign out</button>`);
   bindCodeForm(factorId);
   $("#out").onclick = () => supabase.auth.signOut();
