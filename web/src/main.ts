@@ -151,17 +151,29 @@ function renderSetPassword() {
   };
 }
 
+// The QR code's secret is only returned once, when the factor is created. Keep it
+// for the whole visit so the QR code never changes while someone is scanning it
+// (switching to the phone or back to this tab makes supabase-js re-run routing).
+let pendingEnroll: { id: string; qr: string; secret: string } | null = null;
+
 async function renderMfaEnroll() {
-  // Clear any half-finished setup so a fresh QR code is shown.
   const { data: existing } = await supabase.auth.mfa.listFactors();
-  for (const f of existing?.all ?? []) if (f.status === "unverified") await supabase.auth.mfa.unenroll({ factorId: f.id });
+  const unverified = (existing?.all ?? []).filter((f) => f.status === "unverified");
+  if (pendingEnroll && unverified.some((f) => f.id === pendingEnroll!.id)) return showEnroll(pendingEnroll);
+  // A half-finished setup from an earlier visit: its secret is gone, so start fresh.
+  for (const f of unverified) await supabase.auth.mfa.unenroll({ factorId: f.id });
 
   // issuer is the account name the authenticator app shows ("CIS Tech").
   const { data, error } = await supabase.auth.mfa.enroll({
     factorType: "totp", issuer: "CIS Tech", friendlyName: "Microsoft Authenticator",
   });
   if (error || !data) return renderMessage("Couldn't start two-step verification", error?.message ?? "Try again.");
-  const key = data.totp.secret.replace(/(.{4})/g, "$1 ").trim();
+  pendingEnroll = { id: data.id, qr: data.totp.qr_code, secret: data.totp.secret };
+  showEnroll(pendingEnroll);
+}
+
+function showEnroll(data: { id: string; qr: string; secret: string }) {
+  const key = data.secret.replace(/(.{4})/g, "$1 ").trim();
   authShell("Set up two-step verification", `
     <p class="muted">CIS Tech holds patient information, so every account signs in with a code from Microsoft Authenticator. You set this up once.</p>
     <ol class="steps-list">
@@ -170,7 +182,7 @@ async function renderMfaEnroll() {
       <li>Scan this QR code <b>from inside Microsoft Authenticator</b>, not with your phone's camera. (The camera shows a long line of text that starts with "otpauth" instead of a code.) The app adds an account called <b>CIS Tech</b>.</li>
       <li>Enter the 6-digit code the app shows for CIS Tech.</li>
     </ol>
-    <img class="qr" src="${esc(data.totp.qr_code)}" alt="QR code to scan with Microsoft Authenticator">
+    <img class="qr" src="${esc(data.qr)}" alt="QR code to scan with Microsoft Authenticator">
     <p class="muted small">Can't scan? In the app choose <b>Enter code manually</b>, use <b>CIS Tech</b> as the account name and this key: <code>${esc(key)}</code></p>
     ${codeForm()}`);
   bindCodeForm(data.id);
@@ -193,8 +205,30 @@ function codeForm() {
 function bindCodeForm(factorId: string) {
   $("#code-f").onsubmit = async (e) => {
     e.preventDefault();
-    const { error } = await supabase.auth.mfa.challengeAndVerify({ factorId, code: $<HTMLInputElement>("#code").value.trim() });
-    if (error) return setStatus("#st", "That code didn't work. Codes change every 30 seconds; try the current one.", true);
+    const code = $<HTMLInputElement>("#code").value.trim();
+    const btn = $<HTMLButtonElement>("#code-f button");
+    btn.disabled = true;
+    setStatus("#st", "Checking…");
+    let error: (Error & { code?: string; status?: number }) | null = null;
+    // The check is two quick requests (challenge, then verify) that Supabase expects
+    // from the same network address. Some networks switch addresses between them,
+    // so try the pair a few times before giving up.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      ({ error } = await supabase.auth.mfa.challengeAndVerify({ factorId, code }));
+      if (!error || error.code !== "mfa_ip_address_mismatch") break;
+    }
+    btn.disabled = false;
+    if (error) {
+      if (error.code === "mfa_ip_address_mismatch") {
+        return setStatus("#st", "Your code may be right, but your internet connection keeps changing address, so it can't be checked. Turn off any VPN or private relay, or try another browser or network, then enter the current code.", true);
+      }
+      if (error.code === "session_not_found" || error.code === "session_expired" || error.status === 401 || error.status === 403) {
+        await supabase.auth.signOut({ scope: "local" });
+        return renderSignIn("Your sign-in ended before the code was checked. Sign in again, then enter the current code from Microsoft Authenticator.");
+      }
+      return setStatus("#st", "That code didn't work. Codes change every 30 seconds; enter the one showing now under CIS Tech. If it still fails, check your phone's date and time are set automatically.", true);
+    }
+    pendingEnroll = null;
     route();
   };
 }
@@ -657,7 +691,9 @@ supabase.auth.onAuthStateChange((event) => {
     state.channel?.unsubscribe();
     Object.assign(state, { agency: null, agencies: [], referrals: [], profile: null, loggedIds: "" });
     renderSignIn();
-  } else if (event === "SIGNED_IN" && !state.agency) {
+  } else if (event === "SIGNED_IN" && !state.agency && !document.getElementById("code-f")) {
+    // supabase-js also reports SIGNED_IN when the tab regains focus; don't redraw
+    // the two-step screen under someone who is typing a code.
     setTimeout(route, 0); // supabase-js asks that its own calls wait until this callback returns
   } else if (event === "PASSWORD_RECOVERY") {
     state.needsPassword = true;
