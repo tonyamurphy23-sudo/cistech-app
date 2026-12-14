@@ -4,6 +4,7 @@ import { FunctionsHttpError } from "@supabase/supabase-js";
 import { PAYERS, PROVIDER_TYPES, SERVICES, labelOf } from "./catalog";
 import { EMPTY_INTAKE, LTC_APPLICATION, VERIFY_SECTIONS, type IcdCode, clinicalFlags, normalizeIntake, type Intake, type Verification, type VerifySection } from "./intake";
 import { formatDate, recommend, replyText, type Profile, type Recommendation } from "./match";
+import { computeMetrics, type Group, type MetricRow } from "./metrics";
 import { supabase } from "./supabase";
 
 // ---------------------------------------------------------------------------
@@ -32,7 +33,7 @@ type Referral = {
   intake: Intake;
   verification: Verification;
 };
-type View = "queue" | "new" | "profile" | "team" | "activity";
+type View = "queue" | "new" | "reports" | "profile" | "team" | "activity";
 
 const SLA_MS = 15 * 60 * 1000;
 // Shows a "sample data only" notice until the Supabase and Anthropic BAAs are in place.
@@ -302,6 +303,7 @@ function renderShell() {
       <nav class="tabs" role="tablist">
         <button class="tab" data-view="queue">Queue<span class="count" id="open-count" hidden>0</span></button>
         <button class="tab" data-view="new">New referral</button>
+        <button class="tab" data-view="reports">Reports</button>
         <button class="tab" data-view="profile">Facility profile</button>
         <button class="tab" data-view="team">Team</button>
         ${isManager() ? `<button class="tab" data-view="activity">Activity log</button>` : ""}
@@ -318,7 +320,7 @@ function renderShell() {
 function setView(v: View) {
   state.view = v;
   root.querySelectorAll<HTMLButtonElement>("[data-view]").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.view === v)));
-  ({ queue: renderQueue, new: renderIntake, profile: renderProfile, team: renderTeam, activity: renderActivity })[v]();
+  ({ queue: renderQueue, new: renderIntake, reports: renderReports, profile: renderProfile, team: renderTeam, activity: renderActivity })[v]();
 }
 
 function banner(text: string) {
@@ -858,6 +860,161 @@ function bindIntakeEditor(box: HTMLDetailsElement) {
   form.onsubmit = (e) => { e.preventDefault(); save(); };
 }
 
+// ----- Reports: KPIs and referral conversion -----
+
+const reportState = { days: "30", source: "", status: "", rows: [] as (MetricRow & { id: string; patient_initials: string | null; diagnosis: string | null })[], loadedFor: "" };
+const pct = (x: number | null) => (x == null ? "–" : `${Math.round(x * 100)}%`);
+const money = (x: number | null) => (x == null ? "–" : x.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 }));
+
+async function renderReports() {
+  const key = `${state.agency!.id}:${reportState.days}`;
+  if (reportState.loadedFor !== key) {
+    $("#main").innerHTML = `<div class="panel"><p class="muted">Loading reports…</p></div>`;
+    let q = supabase.from("referrals")
+      .select("id, received_at, responded_at, responded_by, status, source, payer, patient_initials, diagnosis, recommendation, verification, intake")
+      .eq("agency_id", state.agency!.id).order("received_at", { ascending: false }).limit(5000);
+    if (reportState.days !== "all") q = q.gte("received_at", new Date(Date.now() - Number(reportState.days) * 86_400_000).toISOString());
+    const { data, error } = await q;
+    if (error) return banner(`Couldn't load reports: ${error.message}`);
+    reportState.rows = (data ?? []) as typeof reportState.rows;
+    reportState.loadedFor = key;
+  }
+  if (state.view !== "reports") return;
+  const { data: members } = isManager() ? await supabase.from("memberships").select("user_id, email").eq("agency_id", state.agency!.id) : { data: [] };
+  const who = new Map((members ?? []).map((m) => [m.user_id, m.email ?? "Team member"]));
+
+  const all = reportState.rows;
+  const bySource = reportState.source ? all.filter((r) => (r.source?.trim() || "Unknown source") === reportState.source) : all;
+  const m = computeMetrics(bySource, { revenuePerAdmission: state.profile?.revenue_per_admission });
+  const sourcesAll = computeMetrics(all).sources;
+  const list = reportState.status ? bySource.filter((r) => r.status === reportState.status) : bySource;
+
+  const tile = (label: string, value: string, sub = "") => `<div class="stat"><span>${label}</span><b>${value}</b>${sub ? `<small class="muted">${sub}</small>` : ""}</div>`;
+  const groupTable = (title: string, groups: Group[], keyLabel: string, nameOf = (k: string) => k, clickable = false) => `
+    <div class="panel"><h3>${title}</h3><div class="table-wrap"><table>
+      <thead><tr><th>${keyLabel}</th><th class="num">Received</th><th class="num">Accepted</th><th class="num">Declined</th><th class="num">Open</th><th class="num">Conversion</th><th class="num">Median response</th></tr></thead>
+      <tbody>${groups.length ? groups.map((g) => `<tr ${clickable ? `class="row-link" data-source="${esc(g.key)}" tabindex="0" title="Show only ${esc(g.key)}"` : ""}>
+        <td>${esc(nameOf(g.key))}</td><td class="num">${g.received}</td><td class="num">${g.accepted}</td><td class="num">${g.declined}</td><td class="num">${g.open}</td>
+        <td class="num"><b>${pct(g.acceptRate)}</b></td><td class="num">${g.medianMs == null ? "–" : mmss(g.medianMs)}</td></tr>`).join("")
+        : `<tr><td colspan="7" class="muted">No referrals in this period.</td></tr>`}</tbody></table></div></div>`;
+  const bars = (title: string, items: { label: string; count: number }[], empty: string) => {
+    const max = Math.max(1, ...items.map((i) => i.count));
+    return `<div class="panel"><h3>${title}</h3>${items.length ? `<div class="hbars">${items.map((i) => `
+      <div class="hbar" title="${esc(i.label)}: ${i.count}"><span>${esc(i.label)}</span><i><em style="width:${(100 * i.count) / max}%"></em></i><b>${i.count}</b></div>`).join("")}</div>` : `<p class="muted">${empty}</p>`}</div>`;
+  };
+  const decided = m.accepted + m.declined;
+
+  $("#main").innerHTML = `
+    <div class="section-head"><h2>Reports</h2>
+      <div class="filters">
+        <label>Period <select id="r-days">${[["7", "Last 7 days"], ["30", "Last 30 days"], ["90", "Last 90 days"], ["365", "Last 12 months"], ["all", "All time"]].map(([v, l]) => `<option value="${v}" ${v === reportState.days ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        <label>Referral source <select id="r-source"><option value="">All sources</option>${sourcesAll.map((g) => `<option ${g.key === reportState.source ? "selected" : ""}>${esc(g.key)}</option>`).join("")}</select></label>
+      </div></div>
+    ${reportState.source ? `<p class="muted">Showing only referrals from <b>${esc(reportState.source)}</b>. <button class="link" id="r-clear">Show all sources</button></p>` : ""}
+    <div class="stats">
+      ${tile("Referrals received", String(m.received))}
+      ${tile("Conversion (accepted)", pct(m.acceptRate), `${m.accepted} of ${decided} decided`)}
+      ${tile("Median response", m.medianMs == null ? "–" : mmss(m.medianMs))}
+      ${tile("Answered in 15 min", pct(m.withinSla))}
+      ${tile("Waiting now", String(m.open), m.overdue ? `${m.overdue} overdue` : "")}
+      ${tile("Insurance verified", pct(m.insuranceVerified))}
+      ${tile("Est. revenue accepted", money(m.revenueWon), m.revenueWon == null ? "Set revenue per admission in Facility profile" : "")}
+      ${tile("Est. revenue turned away", money(m.revenueTurnedAway))}
+    </div>
+
+    <div class="panel"><h3>Referral conversion</h3>
+      <div class="funnel">${[["Received", m.received], ["Answered", decided], ["Accepted", m.accepted]].map(([l, n], i) => `
+        <div class="hbar"><span>${l}</span><i><em style="width:${m.received ? (100 * Number(n)) / m.received : 0}%"></em></i><b>${n}${i && m.received ? ` <small class="muted">${pct(Number(n) / m.received)}</small>` : ""}</b></div>`).join("")}
+        <div class="hbar"><span>Declined</span><i><em class="alt" style="width:${m.received ? (100 * m.declined) / m.received : 0}%"></em></i><b>${m.declined}</b></div>
+      </div></div>
+
+    ${weeklyChart(m.weeks)}
+    ${reportState.source ? "" : groupTable("Referral sources: click one to isolate it", m.sources, "Source", undefined, true)}
+    <div class="grid2">
+      ${bars("Why referrals were declined", m.declineReasons.map((d) => ({ label: d.reason, count: d.count })), "No declined referrals in this period.")}
+      ${bars("Clinical mix", m.clinical.map((c) => ({ label: c.flag, count: c.count })), "No high-acuity flags in this period.")}
+    </div>
+    ${groupTable("Payer mix", m.payers, "Payer")}
+    ${isManager() ? groupTable("Team performance (who answered)", m.staff, "Team member", (k) => who.get(k) ?? "Former member") : ""}
+
+    <div class="panel"><div class="section-head"><h3>Referrals</h3>
+      <label class="filters">Status <select id="r-status">${[["", "All"], ["accepted", "Accepted"], ["declined", "Declined"], ["open", "Waiting"]].map(([v, l]) => `<option value="${v}" ${v === reportState.status ? "selected" : ""}>${l}</option>`).join("")}</select></label></div>
+      <div class="table-wrap"><table><thead><tr><th>Received</th><th>Source</th><th>Patient</th><th>Payer</th><th>Status</th><th class="num">Response</th><th>Decline reasons</th></tr></thead><tbody>
+      ${list.slice(0, 300).map((r) => {
+        const t = r.responded_at ? Date.parse(r.responded_at) - Date.parse(r.received_at) : null;
+        const why = r.status === "declined" ? (r.recommendation?.reasons ?? []).filter((x) => x.kind === "decline").map((x) => x.text).join("; ") || "Declined by staff" : "";
+        return `<tr><td>${esc(new Date(r.received_at).toLocaleDateString())}</td><td>${esc(r.source || "Unknown")}</td><td>${esc(r.patient_initials || "–")}${r.diagnosis ? ` <span class="muted small">${esc(r.diagnosis)}</span>` : ""}</td>
+          <td>${esc(r.payer ? labelOf(PAYERS, r.payer) : "Unknown")}</td>
+          <td><span class="chip ${r.status === "accepted" ? "accept" : r.status === "declined" ? "decline" : "review"}">${r.status === "open" ? "Waiting" : r.status === "accepted" ? "Accepted" : "Declined"}</span></td>
+          <td class="num">${t == null ? "–" : mmss(t)}</td><td class="small">${esc(why)}</td></tr>`;
+      }).join("") || `<tr><td colspan="7" class="muted">No referrals match.</td></tr>`}
+      </tbody></table></div>${list.length > 300 ? `<p class="muted small">Showing the latest 300 of ${list.length}.</p>` : ""}</div>`;
+
+  $<HTMLSelectElement>("#r-days").onchange = (e) => { reportState.days = (e.target as HTMLSelectElement).value; renderReports(); };
+  $<HTMLSelectElement>("#r-source").onchange = (e) => { reportState.source = (e.target as HTMLSelectElement).value; renderReports(); };
+  $<HTMLSelectElement>("#r-status").onchange = (e) => { reportState.status = (e.target as HTMLSelectElement).value; renderReports(); };
+  root.querySelector<HTMLButtonElement>("#r-clear")?.addEventListener("click", () => { reportState.source = ""; renderReports(); });
+  root.querySelectorAll<HTMLElement>("[data-source]").forEach((tr) => {
+    const go = () => { reportState.source = tr.dataset.source!; renderReports(); scrollTo({ top: 0 }); };
+    tr.onclick = go;
+    tr.onkeydown = (e) => { if (e.key === "Enter") go(); };
+  });
+  bindChartHover();
+  // HIPAA access log: record which referrals this report listed.
+  const ids = list.slice(0, 300).map((r) => r.id);
+  if (ids.length) supabase.rpc("log_access", { p_agency: state.agency!.id, p_record_ids: ids, p_context: "reports" }).then(() => {});
+}
+
+/** Referrals received and accepted per week: grouped bars, legend, hover readout and a table view. */
+function weeklyChart(weeks: { start: string; received: number; accepted: number }[]) {
+  if (!weeks.length) return "";
+  const W = 720, H = 220, padL = 32, padB = 28, padT = 10;
+  const max = Math.max(1, ...weeks.map((w) => w.received));
+  const step = (W - padL) / weeks.length;
+  const bw = Math.max(3, Math.min(22, step / 2 - 4));
+  const y = (v: number) => padT + (H - padT - padB) * (1 - v / max);
+  const ticks = [...new Set([0, Math.round(max / 2), max])];
+  const bar = (x: number, v: number, cls: string) => {
+    const top = y(v), h = H - padB - top;
+    return h <= 0 ? "" : `<path class="${cls}" d="M${x},${H - padB} V${top + Math.min(4, h)} q0,-4 4,-4 h${bw - 8} q4,0 4,4 V${H - padB} Z"/>`;
+  };
+  return `<div class="panel"><div class="section-head"><h3>Referrals by week</h3>
+      <div class="legend"><span><i class="s1"></i>Received</span><span><i class="s2"></i>Accepted</span></div></div>
+    <div class="chart" id="wk-chart"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Referrals received and accepted per week">
+      ${ticks.map((t) => `<line class="grid" x1="${padL}" x2="${W}" y1="${y(t)}" y2="${y(t)}"/><text class="axis" x="${padL - 6}" y="${y(t) + 4}" text-anchor="end">${t}</text>`).join("")}
+      ${weeks.map((w, i) => {
+        const cx = padL + step * i + step / 2;
+        return `<g class="wk" data-i="${i}" tabindex="0" aria-label="Week of ${esc(formatDate(w.start))}: ${w.received} received, ${w.accepted} accepted">
+          <rect class="hit" x="${cx - step / 2}" y="0" width="${step}" height="${H - padB}"/>
+          ${bar(cx - bw - 1, w.received, "s1")}${bar(cx + 1, w.accepted, "s2")}
+          ${weeks.length <= 14 || i % Math.ceil(weeks.length / 14) === 0 ? `<text class="axis" x="${cx}" y="${H - 8}" text-anchor="middle">${esc(formatDate(w.start))}</text>` : ""}
+        </g>`;
+      }).join("")}
+    </svg><div class="tip" hidden></div></div>
+    <details><summary class="small">Show as a table</summary><div class="table-wrap"><table><thead><tr><th>Week of</th><th class="num">Received</th><th class="num">Accepted</th></tr></thead>
+      <tbody>${weeks.map((w) => `<tr><td>${esc(formatDate(w.start))}</td><td class="num">${w.received}</td><td class="num">${w.accepted}</td></tr>`).join("")}</tbody></table></div></details>
+    <script type="application/json" id="wk-data">${JSON.stringify(weeks).replace(/</g, "\\u003c")}</script></div>`;
+}
+
+function bindChartHover() {
+  const chart = root.querySelector<HTMLElement>("#wk-chart");
+  const data = root.querySelector("#wk-data");
+  if (!chart || !data) return;
+  const weeks = JSON.parse(data.textContent ?? "[]") as { start: string; received: number; accepted: number }[];
+  const tip = chart.querySelector<HTMLElement>(".tip")!;
+  const show = (g: SVGGElement) => {
+    const w = weeks[Number(g.dataset.i)];
+    chart.querySelectorAll(".wk.on").forEach((x) => x.classList.remove("on"));
+    g.classList.add("on");
+    tip.innerHTML = `<b>Week of ${esc(formatDate(w.start))}</b><br><i class="s1"></i>Received ${w.received}<br><i class="s2"></i>Accepted ${w.accepted}`;
+    const r = g.getBoundingClientRect(), c = chart.getBoundingClientRect();
+    tip.hidden = false;
+    tip.style.left = `${Math.min(c.width - 150, Math.max(0, r.left - c.left + r.width / 2 - 70))}px`;
+  };
+  chart.querySelectorAll<SVGGElement>(".wk").forEach((g) => { g.onpointerenter = () => show(g); g.onfocus = () => show(g); });
+  chart.onpointerleave = () => { tip.hidden = true; chart.querySelectorAll(".wk.on").forEach((x) => x.classList.remove("on")); };
+}
+
 // ----- Facility profile -----
 
 function renderProfile() {
@@ -872,6 +1029,7 @@ function renderProfile() {
         <label class="field">Provider type<select id="p-type" ${ro}>${PROVIDER_TYPES.map(([v, l]) => `<option value="${v}" ${v === a.provider_type ? "selected" : ""}>${l}</option>`).join("")}</select></label>
         <label class="field">Open slots or beds right now<input id="p-slots" type="number" min="0" value="${p.open_slots}" ${ro}></label>
       </div>
+      <div class="grid3"><label class="field">Average revenue per admission ($)<input id="p-rev" type="number" min="0" step="1" value="${p.revenue_per_admission ?? ""}" placeholder="e.g. 2500" ${ro}><small class="muted">Used for the revenue estimates on the Reports tab.</small></label></div>
       <label class="field">Service area (counties or cities, separated by commas)<input id="p-area" value="${esc(p.service_area.join(", "))}" ${ro}></label>
       <fieldset class="field"><legend>Services you provide</legend><div class="checks">${SERVICES.map(([v, l]) => `<label><input type="checkbox" name="svc" value="${v}" ${p.services.includes(v) ? "checked" : ""} ${ro}>${l}</label>`).join("")}</div></fieldset>
       <fieldset class="field"><legend>Payers you accept</legend><div class="checks">${PAYERS.map(([v, l]) => `<label><input type="checkbox" name="pay" value="${v}" ${p.payers.includes(v) ? "checked" : ""} ${ro}>${l}</label>`).join("")}</div></fieldset>
@@ -891,6 +1049,7 @@ async function saveProfile(e: Event) {
     service_area: $<HTMLInputElement>("#p-area").value.split(",").map((s) => s.trim()).filter(Boolean),
     services: checked("svc"),
     payers: checked("pay"),
+    revenue_per_admission: $<HTMLInputElement>("#p-rev").value === "" ? null : Number($<HTMLInputElement>("#p-rev").value),
   };
   const agencyChanged = name !== a.name || type !== a.provider_type;
   const [r1, r2] = await Promise.all([

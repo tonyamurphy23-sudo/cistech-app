@@ -20,6 +20,8 @@ export type Profile = {
   service_area: string[];
   services: string[];
   payers: string[];
+  /** Average revenue per admission, for the Reports tab's estimates. */
+  revenue_per_admission?: number | null;
 };
 
 const ORDER = { decline: 0, review: 1, ok: 2, accept: 2 } as const;
