@@ -53,6 +53,7 @@ const state = {
   loggedIds: "",
   needsPassword: arrivedToSetPassword,
   email: "",
+  ready: false, // false while an agency's profile and referrals are loading
   openIntake: "" as string, // referral whose intake checklist is expanded on the queue
   draftVerification: {} as Verification, // sign-offs on the new-referral form
 };
@@ -266,8 +267,11 @@ function renderCreateAgency() {
 
 async function openAgency(agency: Agency) {
   state.agency = agency;
+  state.ready = false;
   renderShell();
+  setView(state.view);
   await Promise.all([loadProfile(), loadReferrals()]);
+  state.ready = true;
   state.channel?.unsubscribe();
   state.channel = supabase
     .channel(`referrals-${agency.id}`)
@@ -291,7 +295,7 @@ async function loadReferrals() {
   if (error) return banner(`Couldn't load referrals: ${error.message}`);
   state.referrals = (data ?? []).map((r) => ({ ...r, intake: normalizeIntake(r.intake), verification: (r.verification ?? {}) as Verification })) as Referral[];
   // Don't redraw the queue under someone who is part-way through editing a checklist.
-  if (state.view === "queue" && !root.querySelector("form.intake-edit.dirty")) renderQueue();
+  if (state.ready && state.view === "queue" && !root.querySelector("form.intake-edit.dirty")) renderQueue();
   updateOpenCount();
 }
 
@@ -320,6 +324,8 @@ function renderShell() {
 function setView(v: View) {
   state.view = v;
   root.querySelectorAll<HTMLButtonElement>("[data-view]").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.view === v)));
+  // Until the agency's data is in, show a placeholder rather than a form that would be redrawn under the user.
+  if (!state.ready) { $("#main").innerHTML = `<div class="panel"><p class="muted">Loading…</p></div>`; return; }
   ({ queue: renderQueue, new: renderIntake, reports: renderReports, profile: renderProfile, team: renderTeam, activity: renderActivity })[v]();
 }
 
