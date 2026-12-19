@@ -451,15 +451,19 @@ async function decide(id: string, status: "accepted" | "declined", btn: HTMLButt
   const r = state.referrals.find((x) => x.id === id);
   if (!r || r.status !== "open") return;
   btn.disabled = true;
-  const rec = recommend(r, state.profile);
+  // Save any unsaved checklist edits on this card along with the decision.
+  const form = root.querySelector<HTMLFormElement>(`.ref[data-ref="${id}"] form.intake-edit.dirty`);
+  const intake = form ? readIntake(form) : r.intake;
+  const rec = recommend({ ...r, intake }, state.profile);
   const { error } = await supabase
     .from("referrals")
-    .update({ status, recommendation: rec, reply_text: replyText(r, status, rec, state.agency!.name) })
+    .update({ status, recommendation: rec, reply_text: replyText(r, status, rec, state.agency!.name), ...(form ? { intake } : {}) })
     .eq("id", id);
   if (error) {
     btn.disabled = false;
     return banner(`Couldn't save that decision: ${error.message}`);
   }
+  form?.classList.remove("dirty");
   await loadReferrals();
 }
 
